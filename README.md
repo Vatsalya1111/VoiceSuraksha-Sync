@@ -1,82 +1,327 @@
-# VoiceSuraksha-Sync (`voicelock-gateway`)
+# 🛡️VoiceSuraksha-Sync
+### AI-Powered Voice Security Gateway
 
-Action-bound voice-security gateway powered by **DetectifAI Eidos** (`/v1/speakers/enroll`, `/v1/speakers/verify`) and **Aletheia** (`/v1/deepfake/detect`) for **Telecom SIM Replacement**, **IT Helpdesk MFA Guard**, and cross-domain **Banking / Campus** presets.
+**VoiceSuraksha-Sync** is an action-bound voice security gateway that helps protect sensitive operations using AI-powered speaker verification, deepfake detection, and risk-based policy evaluation.
 
-## Architecture
+It integrates **DetectifAI Eidos** for speaker verification and **DetectifAI Aletheia** for deepfake detection to evaluate voice-based authentication requests.
 
-- **Backend**: Modular-monolith FastAPI + Pydantic + httpx + PostgreSQL / SQLite via SQLAlchemy (`app/db.py`), with deterministic policy rules (`app/policy.py`), server-side hosted ASR (`app/asr.py`), NumPy perceptual spectral fingerprinting (`app/audio_fingerprint.py`), and hybrid in-memory + SQL rate limiting (`app/rate_limit.py`).
-- **Frontend**: Single-file SOC & User UI served directly at `/` (`frontend/index.html`) with strict security headers (`X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, restrictive `Content-Security-Policy`) and no separate frontend build step.
-- **Privacy, Security & UX**: Raw audio is **never** stored in the database; only SHA-256 digests, 64-bit perceptual spectral hashes, pseudonymous `subject_ref` IDs, provider scores/verdicts, and single-use decision token hashes are persisted. Pre-checks (audio replay, silence/clipping quality) block replay attacks and give users fast re-record UX feedback rather than waiting on full downstream verification.
+---
 
-## Outcome Vocabulary (`CANONICAL_OUTCOMES`)
+## 🏗️ System Architecture
 
-Every backend endpoint, audit event, compliance JSON dossier, and dashboard panel uses one vocabulary:
+<img width="1536" height="1024" alt="VoiceSuraksha-Sync Architecture" src="https://github.com/user-attachments/assets/a928b085-7fdd-4a8a-baff-14a6660a25e7" />
 
-- **`APPROVED`**: Voice biometrics (`Eidos`), liveness (`Aletheia`), and server-verified spoken challenge passed with zero blocking context (or completed `STEP-UP` / reviewer approval) — issues one single-use `decision_token` consumed atomically via conditional SQL `UPDATE`.
-- **`STEP-UP`**: Acoustic match succeeded, but contextual or cross-domain risk signals (`AFTER_HOURS_COOLING_HOLD`, `PRIVILEGED_APPROVAL_REQUIRED`, `AMOUNT_REQUIRED`, `HIGH_VALUE_STEP_UP`, `CROSS_DOMAIN_ALERT`, `BORDERLINE_SECOND_CHALLENGE`, `NEW_ENROLLMENT_COOLDOWN`, `RECENT_SIM_SWAP`, `DEVICE_CHANGED`, `HIGH_CALL_VELOCITY`) require out-of-band confirmation (`trusted_app_push`, `manager_callback`, `in_store_kyc`).
-- **`REVIEW / HOLD`**: Evidence was inconclusive or temporarily unavailable (`AUDIO_QUALITY_LOW` for silent/clipped/`<4s` WAV, `PROVIDER_UNAVAILABLE`, `ASR_UNAVAILABLE`, `BORDERLINE_VOICE_HOLD`, `CALL_VELOCITY_HOLD`) — genuine users are never auto-cancelled and receive clickable Non-Voice Accessibility Fallbacks.
-- **`REJECTED`**: Clear negative evidence (`DEEPFAKE_SIGNAL`, `SPEAKER_NO_MATCH`, `AUDIO_REPLAY_DETECTED`, `CHALLENGE_MISMATCH`, `CHALLENGE_EXPIRED`, `RATE_LIMITED`, or reviewer rejection).
 
-## Threat Model
+### 🔄 Authentication Workflow
 
-| Attack Vector | Control Implemented | Deterministic Outcome |
+1. **Voice Input:** The user provides a voice sample.
+2. **Pre-Checks:** The gateway checks audio quality and replay indicators.
+3. **AI Verification:** Aletheia evaluates deepfake risk, while Eidos verifies the speaker.
+4. **Risk & Policy Engine:** Context, domain rules, and risk levels are evaluated.
+5. **Final Decision:** The gateway returns an authentication outcome.
+
+---
+
+## ✨ Key Features
+
+| Feature | Description |
+|---|---|
+| 🎙️ Voice Authentication | Speaker verification using DetectifAI Eidos |
+| 🤖 Deepfake Detection | Voice authenticity analysis using Aletheia |
+| 🔁 Replay Protection | SHA-256 and audio fingerprint-based checks |
+| ⚖️ Risk Evaluation | Context-aware authentication decisions |
+| 🔐 Secure Tokens | Single-use decision tokens |
+| 📋 Audit Logging | Hash-linked audit records |
+| 🚦 Rate Limiting | Request throttling and lockout protection |
+| 🌐 Domain Profiles | Configurable rules for telecom, IT, banking, and campus use cases |
+
+---
+
+## 🔐 Authentication Outcomes
+
+The gateway produces four canonical outcomes:
+
+| Outcome | Meaning |
+|---|---|
+| 🟢 **APPROVED** | Authentication requirements are satisfied |
+| 🟠 **STEP-UP** | Additional verification is required |
+| 🔵 **REVIEW / HOLD** | Request requires further review |
+| 🔴 **REJECTED** | Request fails security or policy checks |
+
+---
+
+## 🌍 Supported Use Cases
+
+| Domain | Use Case | Status |
 |---|---|---|
-| Spoken transcript spoofing | Client transcript ignored in LIVE mode; server calls `ServerASRAdapter` (`ASR_PROVIDER` / `ASR_API_KEY`) | `REJECTED` (`CHALLENGE_MISMATCH`) or `REVIEW / HOLD` (`ASR_UNAVAILABLE`) |
-| Policy context tampering | Server computes IST after-hours window, `privileged_role` from DB, 1h call velocity, and admin-only banking `amount_inr` | `STEP-UP` / `REVIEW / HOLD` enforced regardless of client payload |
-| Re-recorded / gain-scaled audio replay | Exact SHA-256 digest + NumPy 64-bit spectral perceptual hash (`<= 8` Hamming bits) across prior verifications | `REJECTED` (`AUDIO_REPLAY_DETECTED`) |
-| Single-segment splice / deepfake | WAV `>= 8s` split into 2–3 overlapping slices evaluated concurrently; any `fake` slice rejects, disagreement steps up | `REJECTED` (`DEEPFAKE_SIGNAL`) or `STEP-UP` (`BORDERLINE_SECOND_CHALLENGE`) |
-| Token replay & race double-consume | Atomic SQL `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now` + action/resource binding | First `200`, concurrent/replay `409` |
-| Brute-force login & endpoint flooding | In-memory + SQL `GatewayRateLimiter` + 5-fail lockout persisted across restarts | HTTP `429` + `Retry-After` + `RATE_LIMITED` audit event |
-| Audit log tampering | `AuditEvent` SHA-256 hash chain (`prev_hash` → `entry_hash`) verified by `GET /api/v1/audit/verify-chain` | Exact broken index detected |
-| Synthetic voice enrollment | Aletheia `detect_deepfake()` runs BEFORE `enroll_speaker()` | Rejected (`ENROLLMENT_SYNTHETIC_INDICATOR`, not saved) or `503` on outage |
-| Multi-account duplicate voice | Exact `audio_sha256` match + parallel Eidos `verify_with_deepfake()` against `ACTIVE` enrollments (~20s budget) | `PENDING_REVIEW` (`DUPLICATE_VOICE_DETECTED` / `DUPLICATE_CHECK_INCOMPLETE`) |
+| 📱 Telecom | SIM replacement protection | Live MVP |
+| 💻 IT Helpdesk | MFA and password-reset protection | Live Secondary |
+| 🏦 Banking | Voice-based transaction security | Configuration Preset |
+| 🎓 Campus | Student and institutional verification | Configuration Preset |
 
-## Enrollment Protection (Aletheia Deepfake Gate + Duplicate-Voice Check)
+*Domain profiles provide configurable security policies. Real-world integrations with external telecom, banking, and campus systems require partner-side integration.*
 
-Every voice enrollment (`/api/v1/auth/register-with-voice` and `POST /api/v1/enrollments`) passes through `_validate_and_enroll_wav`:
-1. **Enrollment Deepfake Gate (`detect_deepfake`)**: Aletheia (`POST /v1/deepfake/detect`) scores the incoming WAV before Eidos enrolls it. If `verdict == "fake"`, enrollment is blocked (`ENROLLMENT_SYNTHETIC_INDICATOR`) with calm re-record guidance and an audit entry (no "100% FAKE" claim). Any provider error or unparseable verdict fails closed with HTTP `503` (`PROVIDER_UNAVAILABLE`). Passing `score`, `threshold`, `segments`, and `request_id` metadata are stored for SOC review.
-2. **Duplicate-Voice Check (`verify_with_deepfake`)**: Before `enroll_speaker()`, incoming audio is checked against every other `ACTIVE` enrollment via exact `audio_sha256` equality (zero API calls) followed by concurrent `verify_with_deepfake()` checks (max 8 parallel, ~20s budget). Matches or incomplete checks save the enrollment as `PENDING_REVIEW` (`DUPLICATE_VOICE_DETECTED` or `DUPLICATE_CHECK_INCOMPLETE`) rather than hard-rejecting twins/family members. End users see only a neutral manual-review message (matched `subject_ref` is admin-only); critical actions route to `REVIEW / HOLD` (`ENROLLMENT_UNDER_REVIEW`) with fallbacks while `emergency_sim_block` / `wifi_support` remain active. Admins review flagged rows via `GET /api/v1/admin/enrollments?status=PENDING_REVIEW` and `POST /api/v1/admin/enrollments/{subject_ref}/review`.
+---
 
-> **Third-Party Provider Note**: All voice biometric and anti-spoofing evaluations rely exclusively on **DetectifAI Eidos** (`POST /v1/speakers/enroll`, `POST /v1/speakers/verify`) and **DetectifAI Aletheia** (`POST /v1/deepfake/detect`), alongside an optional hosted speech-to-text endpoint configured via `ASR_PROVIDER` (`sarvam`, `deepgram`, or `groq`) — no other external biometric/ML providers or local neural models are used.
+## 🧠 AI Integration
 
-## Gateway Profiles (`GATEWAY_PROFILES`)
+VoiceSuraksha-Sync uses external AI services to evaluate voice authenticity and identity.
 
-1. `telecom` (**LIVE MVP**): `sim_replacement`, `esim_transfer`, `mnp_port_out`, `emergency_sim_block` (`protective_low_friction`), IST after-hours step-up, SIM-age contextual rule (`< 7` days simulated), device-change check, and HMAC-signed `SIM_SWAP_ATTEMPT_BLOCKED` alerts.
-2. `helpdesk` (**LIVE SECONDARY**): `mfa_reset`, `vpn_token_reissue`, `admin_password_reset`, `wifi_support` (`protective_low_friction`), server-backed `privileged_role` manager approval.
-3. `banking` (**CONFIG PRESET**): `card_replacement`, `credit_limit_increase` (reads active unexpired `SIM_SWAP_ATTEMPT_BLOCKED` alerts with TTL, requires admin-verified `amount_inr`, steps up `>= ₹1,00,000`).
-4. `campus` (**CONFIG PRESET**): `portal_recovery`, `registered_contact_change`.
+### DetectifAI Aletheia
+- Deepfake detection.
+- Voice authenticity evaluation.
+- Helps identify potentially manipulated audio.
 
-## Environment Variables
+### DetectifAI Eidos
+- Speaker verification.
+- Voice identity matching.
+- Helps determine whether the voice matches the enrolled speaker.
 
-- `DETECTIF_API_KEY` — Server-side DetectifAI API key (required for live verification).
-- `DETECTIF_BASE_URL` — DetectifAI base URL (default `https://platform.detectif.ai`).
-- `DEMO_MODE` — `false` (LIVE, strict secret validation + `Secure` cookies) or `true` (local demo helper conveniences).
-- `AUTH_SECRET` — `>= 16`-char random secret signing session cookies in LIVE mode.
-- `WEBHOOK_SIGNING_SECRET` — `>= 16`-char random secret signing cross-domain risk events via HMAC-SHA256.
-- `ADMIN_USERNAME` / `ADMIN_PASSWORD` — SOC Admin credentials (`>= 16`-char password required in LIVE mode; compared via PBKDF2-HMAC-SHA256 600k iterations for users and UTF-8 `compare_digest` for admins).
-- `ASR_PROVIDER` / `ASR_API_KEY` / `ASR_LANGUAGE_CODE` — Hosted ASR backend (`sarvam`, `deepgram`, or `groq`, default `en-IN`).
-- `DATABASE_URL` (or `VOICESURAKSHA_DB_URL`) — PostgreSQL URL for durable production persistence on Render, or SQLite URL locally.
+### Optional Speech Recognition
 
-## Setup, Evaluation & Tests
+The project also supports configurable speech recognition providers:
+
+- Sarvam
+- Deepgram
+- Groq
+
+Provider availability depends on environment configuration and API access.
+
+---
+
+## 🛡️ Security Architecture
+
+The gateway is designed to address several voice-authentication threats.
+
+| Threat | Security Control |
+|---|---|
+| 🎭 Voice spoofing | Deepfake detection |
+| 🔁 Replay attacks | Audio fingerprinting and replay checks |
+| 🔑 Token replay | Single-use decision tokens |
+| ⚠️ Brute-force attempts | Rate limiting and lockout |
+| 📝 Audit manipulation | Hash-linked audit records |
+| 👤 Duplicate enrollment | Duplicate voice checks |
+| 🧩 Synthetic enrollment | Deepfake checks during enrollment |
+| ⚖️ Policy tampering | Deterministic policy evaluation |
+
+### Privacy Considerations
+
+- Raw audio is not stored by the gateway as part of its normal persistence workflow.
+- The database stores relevant authentication metadata.
+- Persisted information can include hashes, pseudonymous subject references, provider scores, verdicts, and token hashes.
+- API credentials and secrets are configured through environment variables.
+
+---
+
+## 🧰 Technology Stack
+
+| Technology | Purpose |
+|---|---|
+| 🐍 Python | Core backend language |
+| ⚡ FastAPI | Backend API framework |
+| 📦 Pydantic | Data validation |
+| 🔗 HTTPX | External API communication |
+| 🗄️ SQLAlchemy | Database ORM |
+| 🐘 PostgreSQL | Database support |
+| 🪶 SQLite | Lightweight database option |
+| 🌐 HTML, CSS, JavaScript | Frontend |
+| 🧪 Pytest | Testing framework |
+
+---
+
+## 📂 Project Structure
+
+```text
+VoiceSuraksha-Sync/
+│
+├── app/
+│   ├── main.py
+│   ├── db.py
+│   └── ...
+│
+├── frontend/
+│
+├── scripts/
+│   └── eval_accuracy.py
+│
+├── tests/
+│   └── test_gateway.py
+│
+├── architecture.png
+├── .env.example
+├── .gitignore
+├── CHANGELOG.md
+├── requirements.txt
+├── requirements-dev.txt
+├── render.yaml
+└── README.md
+```
+
+*The tree above highlights the main project directories. Individual files may vary with implementation.*
+
+---
+
+## ⚙️ Installation & Setup
+
+### Prerequisites
+
+Make sure you have installed:
+
+- Python 3.11 or later
+- Git
+- pip
+- Required API credentials for external AI providers
+
+### 1. Clone the Repository
+
+```bash
+git clone <repository-url>
+cd VoiceSuraksha-Sync
+```
+
+### 2. Create a Virtual Environment
+
+**Windows:**
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+```
+
+**Linux / macOS:**
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+### 3. Install Dependencies
+
+```bash
 pip install -r requirements.txt
+```
+
+### 4. Configure Environment Variables
+
+Create your environment file:
+
+**Windows:**
+
+```powershell
 Copy-Item .env.example .env
+```
+
+**Linux / macOS:**
+
+```bash
+cp .env.example .env
+```
+
+Update the values in `.env` according to your configuration.
+
+### 5. Start the Application
+
+```bash
 uvicorn app.main:app --reload
 ```
 
-Run tests:
-```powershell
+The application will be available at:
+
+```text
+http://127.0.0.1:8000
+```
+
+---
+
+## 🔧 Environment Configuration
+
+The application supports the following environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `DETECTIF_API_KEY` | DetectifAI API authentication |
+| `DETECTIF_BASE_URL` | DetectifAI API base URL |
+| `DEMO_MODE` | Demo-mode configuration |
+| `AUTH_SECRET` | Authentication secret |
+| `WEBHOOK_SIGNING_SECRET` | Webhook signature verification |
+| `ADMIN_USERNAME` | Admin account username |
+| `ADMIN_PASSWORD` | Admin account password |
+| `ASR_PROVIDER` | Speech recognition provider |
+| `ASR_API_KEY` | Speech recognition API key |
+| `ASR_LANGUAGE_CODE` | Speech recognition language |
+| `DATABASE_URL` | Database connection URL |
+
+**Security note:** Never commit your `.env` file, API keys, passwords, or other secrets to GitHub.
+
+---
+
+## 🧪 Testing
+
+Run the gateway test suite:
+
+```bash
 pytest -v tests/test_gateway.py
 ```
 
-Run real-audio FAR/FRR evaluation against DetectifAI (no synthetic/fake numbers generated):
-```powershell
+### Real Audio Evaluation
+
+To evaluate the system using an audio dataset:
+
+```bash
 python scripts/eval_accuracy.py --dataset-dir ./eval_wavs --speaker-id <EIDOS_SPEAKER_ID> --output reports/eval_accuracy.json
 ```
 
-## Honest Limitations
+Replace `<EIDOS_SPEAKER_ID>` with the appropriate enrolled speaker identifier.
 
-Voice biometrics and deepfake detection operate strictly as an additional risk and friction layer — never a standalone replacement for carrier KYC, hardware passkeys/OTP, or core bank fraud engines. All partner channels (`trusted_app_push`, `in_store_kyc`, `manager_callback`, banking amount feed, SIM age, device-change flags, and telecom risk propagation) remain explicitly labeled **simulated** integrations in this hackathon MVP. Real-world Eidos/Aletheia accuracy varies with microphone hardware, background noise, codec compression, and regional accents (Indian English, Hindi, Kannada, Hinglish). Local `sqlite:///./voicesuraksha.db` storage is ephemeral across free-tier container redeploys unless managed PostgreSQL (`DATABASE_URL`) is attached. Production telecom deployments would also upgrade batch WAV uploads to real-time SIPREC/WebRTC media streaming and external webhook delivery queues.
+---
+
+## 🚀 Future Scope
+
+Potential improvements include:
+
+- 📞 Real-time telecom and SIP integration.
+- 🏦 Banking platform integration.
+- 🎓 Campus identity verification integration.
+- 📊 Advanced security monitoring dashboard.
+- ☁️ Scalable cloud deployment.
+- 🔍 Improved voice-risk evaluation and testing.
+- 🔔 Real-time alerts for suspicious authentication attempts.
+
+---
+
+## ⚠️ Limitations
+
+- Voice verification should be treated as an additional security layer, not a replacement for KYC, passkeys, OTP, or established fraud-detection systems.
+- Real-world detection performance depends on audio quality, provider capabilities, and testing conditions.
+- External telecom, banking, and campus integrations require partner infrastructure.
+- SQLite deployments on ephemeral hosting environments may not retain data across restarts. Persistent production storage is recommended.
+- Production deployment may require SIPREC/WebRTC integration and reliable webhook processing infrastructure.
+
+---
+
+## 🤝 Third-Party Services
+
+This project integrates with or supports external services, including:
+
+- **DetectifAI Eidos:** Speaker verification.
+- **DetectifAI Aletheia:** Deepfake detection.
+- **Sarvam / Deepgram / Groq:** Optional speech recognition providers.
+
+These services are subject to their respective API terms, availability, and usage policies.
+
+---
+
+## 📌 Project Information
+
+**Project:** VoiceSuraksha-Sync  
+**Category:** AI / Cybersecurity / Voice Authentication  
+**Backend:** Python, FastAPI  
+**AI Integration:** DetectifAI Eidos and Aletheia  
+**Database:** PostgreSQL / SQLite
+
+---
+
+<p align="center">
+  🛡️ <b>VoiceSuraksha-Sync</b><br>
+  <i>Securing voice-based interactions through intelligent verification.</i>
+</p>
